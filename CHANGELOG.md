@@ -6,7 +6,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-No unreleased changes yet. Please send PRs!
+- iface: rate-limit neighbor discovery per address, so an on-link host that never answers ARP no longer stops lookups of the gateway.
 
 ## [0.13.1] - 2026-05-01
 
