@@ -292,6 +292,10 @@ name = "arp_starvation"
 required-features = ["std", "medium-ethernet", "proto-ipv4", "socket-tcp"]
 
 [[test]]
+name = "ndisc_starvation"
+required-features = ["std", "medium-ethernet", "proto-ipv6", "socket-tcp", "socket-udp"]
+
+[[test]]
 name = "netsim"
 required-features = ["_netsim"]
 
