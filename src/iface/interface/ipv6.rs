@@ -250,6 +250,24 @@ impl InterfaceInner {
             );
         }
 
+        // A link-local sender is on-link, and its frame names its link-layer address: learn it,
+        // so an answer needs no Neighbor Solicitation (a multicast that a lossy link may drop).
+        // Only for an address not known yet: a received packet never replaces a neighbor.
+        #[cfg(feature = "medium-ethernet")]
+        if ipv6_repr.src_addr.is_link_local()
+            && matches!(source_hardware_addr, HardwareAddress::Ethernet(mac) if mac.is_unicast())
+            && !self
+                .neighbor_cache
+                .lookup(&IpAddress::Ipv6(ipv6_repr.src_addr), self.now)
+                .found()
+        {
+            self.neighbor_cache.fill(
+                IpAddress::Ipv6(ipv6_repr.src_addr),
+                source_hardware_addr,
+                self.now,
+            );
+        }
+
         self.process_nxt_hdr(
             sockets,
             meta,
