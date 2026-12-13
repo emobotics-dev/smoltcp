@@ -161,9 +161,60 @@ const RTTE_MIN_RTO: u32 = 1000;
 // seconds
 const RTTE_MAX_RTO: u32 = 60_000;
 
+/// The bounds a computed retransmission timeout is clamped into, and that the
+/// initial one starts within.
+///
+/// The defaults are RFC 6298's: RTO rounded up to 1 s (2.4), at most 60 s (2.5).
+/// A protocol that runs over a short link may require tighter ones: ISO 15118-20
+/// [V2G20-2134] requires a computed RTO under 400 ms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct RtoBounds {
+    min: Duration,
+    max: Duration,
+}
+
+impl RtoBounds {
+    /// Bounds from `min` to `max`; `None` if `min` is zero or above `max`.
+    pub const fn new(min: Duration, max: Duration) -> Option<Self> {
+        if min.total_millis() == 0 || min.total_millis() > max.total_millis() {
+            None
+        } else {
+            Some(Self { min, max })
+        }
+    }
+
+    /// The least computed retransmission timeout.
+    pub const fn min(&self) -> Duration {
+        self.min
+    }
+
+    /// The greatest computed retransmission timeout.
+    pub const fn max(&self) -> Duration {
+        self.max
+    }
+
+    fn clamp(&self, rto_ms: u32) -> u32 {
+        let min = u32::try_from(self.min.total_millis()).unwrap_or(u32::MAX);
+        let max = u32::try_from(self.max.total_millis()).unwrap_or(u32::MAX);
+        rto_ms.clamp(min, max)
+    }
+}
+
+impl Default for RtoBounds {
+    fn default() -> Self {
+        Self {
+            min: Duration::from_millis(RTTE_MIN_RTO as u64),
+            max: Duration::from_millis(RTTE_MAX_RTO as u64),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 struct RttEstimator {
+    /// What every computed RTO is clamped into.
+    bounds: RtoBounds,
     /// true if we have made at least one rtt measurement.
     have_measurement: bool,
     // Using u32 instead of Duration to save space (Duration is i64)
@@ -180,19 +231,24 @@ struct RttEstimator {
 
 impl Default for RttEstimator {
     fn default() -> Self {
+        Self::new(RtoBounds::default())
+    }
+}
+
+impl RttEstimator {
+    fn new(bounds: RtoBounds) -> Self {
         Self {
+            bounds,
             have_measurement: false,
             srtt: 0,   // ignored, will be overwritten on first measurement.
             rttvar: 0, // ignored, will be overwritten on first measurement.
-            rto: RTTE_INITIAL_RTO,
+            rto: bounds.clamp(RTTE_INITIAL_RTO),
             timestamp: None,
             max_seq_sent: None,
             rto_count: 0,
         }
     }
-}
 
-impl RttEstimator {
     fn retransmission_timeout(&self) -> Duration {
         Duration::from_millis(self.rto as _)
     }
@@ -212,7 +268,7 @@ impl RttEstimator {
 
         // RFC 6298 (2.2), (2.3)
         let margin = RTTE_MIN_MARGIN.max(self.rttvar * RTTE_K);
-        self.rto = (self.srtt + margin).clamp(RTTE_MIN_RTO, RTTE_MAX_RTO);
+        self.rto = self.bounds.clamp(self.srtt + margin);
 
         self.rto_count = 0;
 
@@ -467,6 +523,7 @@ pub struct Socket<'a> {
     state: State,
     timer: Timer,
     rtte: RttEstimator,
+    rto_bounds: RtoBounds,
     assembler: Assembler,
     rx_buffer: SocketBuffer<'a>,
     rx_fin_received: bool,
@@ -575,6 +632,7 @@ impl<'a> Socket<'a> {
             state: State::Closed,
             timer: Timer::new(),
             rtte: RttEstimator::default(),
+            rto_bounds: RtoBounds::default(),
             assembler: Assembler::new(),
             tx_buffer,
             rx_buffer,
@@ -783,6 +841,26 @@ impl<'a> Socket<'a> {
         self.timeout = duration
     }
 
+    /// Set the bounds every computed retransmission timeout is clamped into, and
+    /// that the initial one starts within. Backing off after a retransmission
+    /// still doubles it (RFC 6298 (5.5)), up to 60 s.
+    ///
+    /// Takes effect at once, and stays across a reset and the next connection.
+    pub fn set_rto_bounds(&mut self, bounds: RtoBounds) {
+        self.rto_bounds = bounds;
+        self.rtte.bounds = bounds;
+        if !self.rtte.have_measurement {
+            self.rtte.rto = bounds.clamp(RTTE_INITIAL_RTO);
+        } else {
+            self.rtte.rto = bounds.clamp(self.rtte.rto);
+        }
+    }
+
+    /// The bounds of the retransmission timeout ([`set_rto_bounds`](Self::set_rto_bounds)).
+    pub fn rto_bounds(&self) -> RtoBounds {
+        self.rto_bounds
+    }
+
     /// Set the ACK delay duration.
     ///
     /// By default, the ACK delay is set to 10ms.
@@ -891,7 +969,7 @@ impl<'a> Socket<'a> {
 
         self.state = State::Closed;
         self.timer = Timer::new();
-        self.rtte = RttEstimator::default();
+        self.rtte = RttEstimator::new(self.rto_bounds);
         self.assembler = Assembler::new();
         self.tx_buffer.clear();
         self.rx_buffer.clear();
@@ -6726,6 +6804,37 @@ mod test {
     }
 
     #[test]
+    fn test_retransmit_within_rto_bounds() {
+        // ISO 15118-20's profile: a lost segment is sent again at the bound's
+        // top, and a second loss is still recovered within 500 ms.
+        let mut s = socket_established();
+        s.set_rto_bounds(
+            RtoBounds::new(Duration::from_millis(50), Duration::from_millis(110)).unwrap(),
+        );
+        s.send_slice(b"abcdef").unwrap();
+        recv!(s, time 0, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"abcdef"[..],
+            ..RECV_TEMPL
+        }));
+        recv_nothing!(s, time 109);
+        recv!(s, time 110, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"abcdef"[..],
+            ..RECV_TEMPL
+        }));
+        recv_nothing!(s, time 329);
+        recv!(s, time 330, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"abcdef"[..],
+            ..RECV_TEMPL
+        }));
+    }
+
+    #[test]
     fn test_data_retransmit_ack_more_than_expected() {
         let mut s = socket_established();
         s.remote_mss = 6;
@@ -8709,6 +8818,44 @@ mod test {
             r.sample(2000);
             assert_eq!(r.retransmission_timeout(), Duration::from_millis(rto));
         }
+    }
+
+    #[test]
+    fn test_rtt_estimator_bounds_clamp_the_computed_rto() {
+        let bounds = RtoBounds::new(Duration::from_millis(50), Duration::from_millis(110)).unwrap();
+        let mut r = RttEstimator::new(bounds);
+        // Before any sample: the 1 s initial RTO, clamped.
+        assert_eq!(r.retransmission_timeout(), Duration::from_millis(110));
+        for _ in 0..20 {
+            r.sample(5);
+        }
+        assert_eq!(r.retransmission_timeout(), Duration::from_millis(50));
+        r.sample(400);
+        assert_eq!(r.retransmission_timeout(), Duration::from_millis(110));
+    }
+
+    #[test]
+    fn test_rtt_estimator_backoff_doubles_past_the_bounds() {
+        let bounds = RtoBounds::new(Duration::from_millis(50), Duration::from_millis(110)).unwrap();
+        let mut r = RttEstimator::new(bounds);
+        r.on_retransmit();
+        assert_eq!(r.retransmission_timeout(), Duration::from_millis(220));
+    }
+
+    #[test]
+    fn test_rto_bounds_reject_an_empty_range() {
+        assert!(RtoBounds::new(Duration::from_millis(0), Duration::from_millis(10)).is_none());
+        assert!(RtoBounds::new(Duration::from_millis(20), Duration::from_millis(10)).is_none());
+    }
+
+    #[test]
+    fn test_rto_bounds_survive_a_reset() {
+        let mut s = socket();
+        let bounds = RtoBounds::new(Duration::from_millis(50), Duration::from_millis(110)).unwrap();
+        s.set_rto_bounds(bounds);
+        s.reset();
+        assert_eq!(s.rto_bounds(), bounds);
+        assert_eq!(s.rtte.retransmission_timeout(), Duration::from_millis(110));
     }
 
     #[test]
