@@ -161,8 +161,9 @@ const RTTE_MIN_RTO: u32 = 1000;
 // seconds
 const RTTE_MAX_RTO: u32 = 60_000;
 
-/// The bounds a computed retransmission timeout is clamped into, and that the
-/// initial one starts within.
+/// The bounds a computed retransmission timeout is clamped into, that the
+/// initial one starts within, and that the backoff on a retransmission doubles
+/// up to (RFC 6298 5.5).
 ///
 /// The defaults are RFC 6298's: RTO rounded up to 1 s (2.4), at most 60 s (2.5).
 /// A protocol that runs over a short link may require tighter ones: ISO 15118-20
@@ -312,8 +313,8 @@ impl RttEstimator {
 
         // RFC 6298 (5.5) The host MUST set RTO <- RTO * 2 ("back off the timer").  The
         // maximum value discussed in (2.5) above may be used to provide
-        // an upper bound to this doubling operation.
-        self.rto = (self.rto * 2).min(RTTE_MAX_RTO);
+        // an upper bound to this doubling operation: the bounds' maximum.
+        self.rto = self.bounds.clamp(self.rto.saturating_mul(2));
         tcp_trace!("rtte: doubling rto to {:?}", self.rto);
 
         // RFC 6298: a TCP implementation MAY clear SRTT and RTTVAR after
@@ -6806,7 +6807,7 @@ mod test {
     #[test]
     fn test_retransmit_within_rto_bounds() {
         // ISO 15118-20's profile: a lost segment is sent again at the bound's
-        // top, and a second loss is still recovered within 500 ms.
+        // top, and every further loss again after at most that long.
         let mut s = socket_established();
         s.set_rto_bounds(
             RtoBounds::new(Duration::from_millis(50), Duration::from_millis(110)).unwrap(),
@@ -6820,6 +6821,13 @@ mod test {
         }));
         recv_nothing!(s, time 109);
         recv!(s, time 110, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"abcdef"[..],
+            ..RECV_TEMPL
+        }));
+        recv_nothing!(s, time 219);
+        recv!(s, time 220, Ok(TcpRepr {
             seq_number: LOCAL_SEQ + 1,
             ack_number: Some(REMOTE_SEQ + 1),
             payload:    &b"abcdef"[..],
@@ -8835,11 +8843,26 @@ mod test {
     }
 
     #[test]
-    fn test_rtt_estimator_backoff_doubles_past_the_bounds() {
+    fn test_rtt_estimator_backoff_stays_within_the_bounds() {
         let bounds = RtoBounds::new(Duration::from_millis(50), Duration::from_millis(110)).unwrap();
         let mut r = RttEstimator::new(bounds);
+        for _ in 0..20 {
+            r.sample(5);
+        }
+        assert_eq!(r.retransmission_timeout(), Duration::from_millis(50));
         r.on_retransmit();
-        assert_eq!(r.retransmission_timeout(), Duration::from_millis(220));
+        assert_eq!(r.retransmission_timeout(), Duration::from_millis(100));
+        r.on_retransmit();
+        assert_eq!(r.retransmission_timeout(), Duration::from_millis(110));
+        r.on_retransmit();
+        assert_eq!(r.retransmission_timeout(), Duration::from_millis(110));
+    }
+
+    #[test]
+    fn test_rtt_estimator_default_backoff_doubles_past_a_second() {
+        let mut r = RttEstimator::default();
+        r.on_retransmit();
+        assert_eq!(r.retransmission_timeout(), Duration::from_millis(2000));
     }
 
     #[test]

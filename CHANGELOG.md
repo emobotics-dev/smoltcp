@@ -6,7 +6,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-- tcp: per-socket bounds on the retransmission timeout (`Socket::set_rto_bounds`), for protocols that require a short one: ISO 15118-20 requires a computed RTO under 400 ms.
+- tcp: per-socket bounds on the retransmission timeout (`Socket::set_rto_bounds`), for protocols that require a short one: ISO 15118-20 requires a computed RTO under 400 ms. The backoff on a retransmission doubles up to the bounds' maximum (RFC 6298 5.5).
 - iface: rate-limit neighbor discovery per address, so an on-link host that never answers ARP no longer stops lookups of the gateway.
 
 ## [0.13.1] - 2026-05-01
